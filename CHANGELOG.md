@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0
+
+- **Levels 10 to 12 and gzip headers.** Added near-optimal compression at levels 10 to 12
+  (`Level::BEST`), using libdeflate's iterative cost-model match parsing, and `GzipHeader`
+  with `gzip_compress_with_header` and `gzip_decompress_with_header` for `FNAME`, `FCOMMENT`,
+  `mtime`, `os`, `xfl` and a verified `FHCRC` header checksum. Added the `gzip_and_levels`
+  example. Output at levels 0 to 9 is unchanged.
+
+- **`#![no_std]` targets checked in CI, and fuzzing.** CI now builds with default features
+  off for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Added `cargo fuzz` targets
+  (`fuzz/`) and a `fuzz_smoke` test, and docs.rs now builds with every feature.
+
+- The repository moved to <https://github.com/nrp-foundry/libdeflate_nrp>.
+
 ## 0.3.0
 
 - **Gzip, CRC-32 and compression level 1.** Added RFC 1952 Gzip compression and decompression
@@ -58,4 +72,4 @@
 ## 0.1.0
 
 - First release: libdeflate's compressor (levels 0 and 2 to 9) and decompressor, moved out
-  of [rustbcx](https://github.com/OctoKeights/rustbcx), where it was `rustbcx::libdeflate`.
+  of [rustbcx](https://github.com/nrp-foundry/rustbcx), where it was `rustbcx::libdeflate`.

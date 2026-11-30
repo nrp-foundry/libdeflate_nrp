@@ -1,0 +1,28 @@
+[package]
+name = "libdeflate_nrp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+libdeflate_nrp = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "decompress_untrusted"
+path = "fuzz_targets/decompress_untrusted.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip_and_gzip"
+path = "fuzz_targets/roundtrip_and_gzip.rs"
+test = false
+doc = false
+bench = false

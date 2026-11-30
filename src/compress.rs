@@ -1,15 +1,18 @@
 //! The compressor: libdeflate's `deflate_compress.c` (with `hc_matchfinder.h`,
-//! `ht_matchfinder.h`, and `matchfinder_common.h`), `zlib_compress.c`, and `gzip_compress.c`.
+//! `ht_matchfinder.h`, and `matchfinder_common.h`), `zlib_compress.c`, and `gzip_compress.c`,
+//! extended with RFC 1952 `GzipHeader` metadata and iterative near-optimal match parsing at
+//! levels 10 to 12.
 //!
 //! Level 0 stores the data. Level 1 finds 4-byte matches in a compact hash table. Levels 2 to
 //! 9 find matches in hash chains and choose between them greedily (2 to 4), lazily (5 to 7),
-//! or looking two positions ahead (8 and 9), ending blocks where the data's statistics change
-//! and writing each as whichever kind of block is smallest.
+//! or looking two positions ahead (8 and 9). Levels 10 to 12 gather candidate matches across
+//! each block and run iterative minimum-cost forward dynamic programming over symbol bit costs.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{Error, Level, adler32, crc32};
+use crate::gzip::{FLG_FCOMMENT, FLG_FEXTRA, FLG_FHCRC, FLG_FNAME, GzipHeader};
+use crate::{Error, Level, adler32, crc32, crc32_update};
 
 const MIN_MATCH_LEN: u32 = 3;
 const MAX_MATCH_LEN: u32 = 258;
@@ -748,6 +751,175 @@ impl HashChains {
             self.advance_hashes(input, pos);
         }
     }
+
+    /// Inserts `pos` and appends every strictly longer match found along the hash chain (from
+    /// closest to farthest offset) to `out`, returning the longest match length (`0` if none).
+    fn find_matches(
+        &mut self,
+        input: &[u8],
+        pos: usize,
+        max_len: u32,
+        nice_len: u32,
+        max_depth: u32,
+        out: &mut Vec<MatchCandidate>,
+    ) -> u32 {
+        let cur = self.relative(pos);
+        let base = self.base as isize;
+        let cutoff = (cur as u32).wrapping_sub(WINDOW_SIZE as u32) as i16;
+        if max_len < 3 {
+            return 0;
+        }
+        if max_len == 3 {
+            return self.find_match_len3_end(input, pos, cur, base, cutoff, out);
+        }
+
+        let (hash3, hash4) = (self.next_hash3 as usize, self.next_hash4 as usize);
+        let node3 = self.hash3_heads[hash3];
+        let node4 = self.hash4_heads[hash4];
+        self.hash3_heads[hash3] = cur as i16;
+        self.hash4_heads[hash4] = cur as i16;
+        self.previous[cur] = node4;
+        if pos + 5 <= input.len() {
+            self.advance_hashes(input, pos + 1);
+        }
+
+        let start_out = out.len();
+        let seq4 = load_u32(input, pos);
+        let mut best_len = 2u32;
+        if node3 > cutoff {
+            let at3 = (base + isize::from(node3)) as usize;
+            if load_u32(input, at3) & 0xFF_FFFF == seq4 & 0xFF_FFFF {
+                let offset = (pos - at3) as u32;
+                best_len = 3;
+                out.push(MatchCandidate {
+                    len_minus_3: 0,
+                    slot: offset_slot(offset),
+                    offset_minus_1: (offset - 1) as u16,
+                });
+            }
+        }
+        if node4 <= cutoff {
+            return if best_len >= 3 { best_len } else { 0 };
+        }
+        self.walk_chain4(
+            input, pos, base, cutoff, node4, seq4, best_len, max_len, nice_len, max_depth,
+            start_out, out,
+        )
+    }
+
+    fn find_match_len3_end(
+        &mut self,
+        input: &[u8],
+        pos: usize,
+        cur: usize,
+        base: isize,
+        cutoff: i16,
+        out: &mut Vec<MatchCandidate>,
+    ) -> u32 {
+        let seq3 = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], 0]);
+        let hash3 = hash(seq3, HASH3_BITS) as usize;
+        let node3 = self.hash3_heads[hash3];
+        self.hash3_heads[hash3] = cur as i16;
+        if node3 > cutoff {
+            let at = (base + isize::from(node3)) as usize;
+            if input[at..at + 3] == input[pos..pos + 3] {
+                let offset = (pos - at) as u32;
+                out.push(MatchCandidate {
+                    len_minus_3: 0,
+                    slot: offset_slot(offset),
+                    offset_minus_1: (offset - 1) as u16,
+                });
+                return 3;
+            }
+        }
+        0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_chain4(
+        &self,
+        input: &[u8],
+        pos: usize,
+        base: isize,
+        cutoff: i16,
+        mut node4: i16,
+        seq4: u32,
+        mut best_len: u32,
+        max_len: u32,
+        nice_len: u32,
+        mut depth_left: u32,
+        start_out: usize,
+        out: &mut Vec<MatchCandidate>,
+    ) -> u32 {
+        let absolute = |node: i16| (base + isize::from(node)) as usize;
+        let previous = &self.previous;
+        let mut step = |node: &mut i16| {
+            *node = previous[usize::from(*node as u16) & (WINDOW_SIZE - 1)];
+            depth_left = depth_left.wrapping_sub(1);
+            *node > cutoff && depth_left != 0
+        };
+
+        loop {
+            let at = absolute(node4);
+            if load_u32(input, at) == seq4 {
+                let len = match_len(input, pos, at, 4, max_len);
+                let offset = (pos - at) as u32;
+                let offset_minus_1 = (offset - 1) as u16;
+                best_len = len;
+                if out.len() > start_out
+                    && let Some(last) = out.last_mut()
+                    && last.offset_minus_1 == offset_minus_1
+                {
+                    last.len_minus_3 = (len - 3) as u8;
+                } else {
+                    out.push(MatchCandidate {
+                        len_minus_3: (len - 3) as u8,
+                        slot: offset_slot(offset),
+                        offset_minus_1,
+                    });
+                }
+                break;
+            }
+            if !step(&mut node4) {
+                return if best_len >= 3 { best_len } else { 0 };
+            }
+        }
+
+        if best_len >= nice_len || !step(&mut node4) {
+            return best_len;
+        }
+
+        loop {
+            let at = loop {
+                let at = absolute(node4);
+                let tail = best_len as usize - 3;
+                if load_u32(input, at + tail) == load_u32(input, pos + tail)
+                    && load_u32(input, at) == seq4
+                {
+                    break at;
+                }
+                if !step(&mut node4) {
+                    return best_len;
+                }
+            };
+            let len = match_len(input, pos, at, 4, max_len);
+            if len > best_len {
+                best_len = len;
+                let offset = (pos - at) as u32;
+                out.push(MatchCandidate {
+                    len_minus_3: (len - 3) as u8,
+                    slot: offset_slot(offset),
+                    offset_minus_1: (offset - 1) as u16,
+                });
+                if best_len >= nice_len {
+                    return best_len;
+                }
+            }
+            if !step(&mut node4) {
+                return best_len;
+            }
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------------
@@ -878,7 +1050,7 @@ struct Sequence {
     offset_slot: u8,
 }
 
-/// How a level parses: stored, fast hash table, greedy, lazy, or two-step lazy.
+/// How a level parses: stored, fast hash table, greedy, lazy, two-step lazy, or near-optimal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Parser {
     Store,
@@ -886,6 +1058,223 @@ enum Parser {
     Greedy,
     Lazy,
     Lazy2,
+    NearOptimal { passes: u8 },
+}
+
+/// Fixed-point shift for symbol bit costs in near-optimal forward DP (`1 bit = 16` units).
+const COST_SHIFT: u32 = 4;
+const INF_COST: u32 = u32::MAX / 2;
+
+/// A match candidate recorded at a position during near-optimal match gathering.
+#[derive(Clone, Copy)]
+struct MatchCandidate {
+    len_minus_3: u8,
+    slot: u8,
+    offset_minus_1: u16,
+}
+
+/// Forward dynamic-programming node for a single byte position in a block.
+#[derive(Clone, Copy)]
+struct DpNode {
+    cost: u32,
+    len: u16,
+    offset_minus_1: u16,
+}
+
+/// Reusable scratch buffers for near-optimal iterative block parsing (levels 10 to 12).
+#[derive(Default)]
+struct NearOptimalBuffers {
+    dp: Vec<DpNode>,
+    match_offsets: Vec<u32>,
+    match_candidates: Vec<MatchCandidate>,
+    best_sequences: Vec<Sequence>,
+}
+
+type CostTables = (
+    [u32; NUM_LITERALS],
+    [u32; MAX_MATCH_LEN as usize + 1],
+    [u32; NUM_OFFSET_SYMS],
+);
+
+fn initial_static_bit_costs() -> CostTables {
+    let mut lit_costs = [0u32; NUM_LITERALS];
+    for (sym, cost) in lit_costs.iter_mut().enumerate() {
+        *cost = (if sym < 144 { 8 } else { 9 }) << COST_SHIFT;
+    }
+    let mut len_costs = [0u32; MAX_MATCH_LEN as usize + 1];
+    for len in MIN_MATCH_LEN..=MAX_MATCH_LEN {
+        let slot = usize::from(LENGTH_SLOTS[len as usize]);
+        let sym = FIRST_LENGTH_SYM + slot;
+        len_costs[len as usize] =
+            (FIXED_CODES.litlen_len(sym) + LENGTH_EXTRA_BITS[slot]) << COST_SHIFT;
+    }
+    let mut slot_costs = [0u32; NUM_OFFSET_SYMS];
+    for (slot, &extra) in OFFSET_EXTRA_BITS.iter().enumerate() {
+        slot_costs[slot] = (5 + extra) << COST_SHIFT;
+    }
+    (lit_costs, len_costs, slot_costs)
+}
+
+fn codes_to_bit_costs(codes: &Codes) -> CostTables {
+    let max_litlen = codes.lens[..NUM_LITLEN_SYMS]
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(8);
+    let default_litlen = u32::from((max_litlen + 2).clamp(8, 15));
+    let max_offset = codes.lens[NUM_LITLEN_SYMS..]
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(5);
+    let default_offset = u32::from((max_offset + 2).clamp(5, 16));
+
+    let mut lit_costs = [0u32; NUM_LITERALS];
+    for (sym, cost) in lit_costs.iter_mut().enumerate() {
+        let bits = codes.litlen_len(sym);
+        *cost = (if bits == 0 { default_litlen } else { bits }) << COST_SHIFT;
+    }
+
+    let mut len_costs = [0u32; MAX_MATCH_LEN as usize + 1];
+    for len in MIN_MATCH_LEN..=MAX_MATCH_LEN {
+        let slot = usize::from(LENGTH_SLOTS[len as usize]);
+        let sym = FIRST_LENGTH_SYM + slot;
+        let bits = codes.litlen_len(sym);
+        let code_bits = if bits == 0 { default_litlen } else { bits };
+        len_costs[len as usize] = (code_bits + LENGTH_EXTRA_BITS[slot]) << COST_SHIFT;
+    }
+
+    let mut slot_costs = [0u32; NUM_OFFSET_SYMS];
+    for (slot, &extra) in OFFSET_EXTRA_BITS.iter().enumerate() {
+        let bits = codes.offset_len(slot);
+        let code_bits = if bits == 0 { default_offset } else { bits };
+        slot_costs[slot] = (code_bits + extra) << COST_SHIFT;
+    }
+    (lit_costs, len_costs, slot_costs)
+}
+
+impl NearOptimalBuffers {
+    /// Runs minimum-cost forward dynamic programming across `block`, then reverses the optimal
+    /// arrival links in-place so `self.dp[pos]` holds the chosen forward transition at `pos`.
+    fn run_forward_dp(&mut self, block: &[u8], costs: &CostTables) {
+        let (lit_costs, len_costs, slot_costs) = costs;
+        let block_len = block.len();
+        if self.dp.len() <= block_len {
+            self.dp.resize(
+                block_len + 1,
+                DpNode {
+                    cost: INF_COST,
+                    len: 0,
+                    offset_minus_1: 0,
+                },
+            );
+        }
+        self.dp[0] = DpNode {
+            cost: 0,
+            len: 0,
+            offset_minus_1: 0,
+        };
+        self.dp[1..=block_len].fill(DpNode {
+            cost: INF_COST,
+            len: 0,
+            offset_minus_1: 0,
+        });
+
+        for i in 0..block_len {
+            let cur_cost = self.dp[i].cost;
+            let lit_cost = cur_cost + lit_costs[usize::from(block[i])];
+            if lit_cost < self.dp[i + 1].cost {
+                self.dp[i + 1] = DpNode {
+                    cost: lit_cost,
+                    len: 1,
+                    offset_minus_1: 0,
+                };
+            }
+
+            let start = self.match_offsets[i] as usize;
+            let end = self.match_offsets[i + 1] as usize;
+            let mut sublen = MIN_MATCH_LEN as usize;
+            for cand in &self.match_candidates[start..end] {
+                let max_len = (usize::from(cand.len_minus_3) + 3).min(block_len - i);
+                if max_len < sublen {
+                    continue;
+                }
+                let base_cost = cur_cost + slot_costs[usize::from(cand.slot)];
+                let offset_minus_1 = cand.offset_minus_1;
+                for len in sublen..=max_len {
+                    let new_cost = base_cost + len_costs[len];
+                    if new_cost < self.dp[i + len].cost {
+                        self.dp[i + len] = DpNode {
+                            cost: new_cost,
+                            len: len as u16,
+                            offset_minus_1,
+                        };
+                    }
+                }
+                sublen = max_len + 1;
+            }
+        }
+
+        let mut cur = block_len;
+        let mut next_len = self.dp[cur].len;
+        let mut next_off = self.dp[cur].offset_minus_1;
+        while cur > 0 {
+            let prev = cur - usize::from(next_len);
+            let prev_in_len = self.dp[prev].len;
+            let prev_in_off = self.dp[prev].offset_minus_1;
+            self.dp[prev].len = next_len;
+            self.dp[prev].offset_minus_1 = next_off;
+            cur = prev;
+            next_len = prev_in_len;
+            next_off = prev_in_off;
+        }
+    }
+
+    /// Walks the forward DP path across `block`, populating `sequences` and `freqs` and
+    /// returning the final sequence index (`current`).
+    fn extract_sequences(
+        &self,
+        block: &[u8],
+        sequences: &mut Vec<Sequence>,
+        freqs: &mut Frequencies,
+    ) -> usize {
+        *freqs = Frequencies::default();
+        if sequences.is_empty() {
+            sequences.push(Sequence::default());
+        }
+        sequences[0] = Sequence::default();
+        let mut current = 0usize;
+        let mut pos = 0usize;
+        let block_len = block.len();
+
+        while pos < block_len {
+            let len = u32::from(self.dp[pos].len);
+            if len <= 1 {
+                let lit = block[pos];
+                freqs.litlen[usize::from(lit)] += 1;
+                sequences[current].literals += 1;
+                pos += 1;
+            } else {
+                let offset = u32::from(self.dp[pos].offset_minus_1) + 1;
+                let slot = offset_slot(offset);
+                freqs.litlen[FIRST_LENGTH_SYM + usize::from(LENGTH_SLOTS[len as usize])] += 1;
+                freqs.offset[usize::from(slot)] += 1;
+                let seq = &mut sequences[current];
+                seq.length = len;
+                seq.offset = offset;
+                seq.offset_slot = slot;
+                current += 1;
+                if current >= sequences.len() {
+                    sequences.push(Sequence::default());
+                } else {
+                    sequences[current] = Sequence::default();
+                }
+                pos += len as usize;
+            }
+        }
+        freqs.litlen[END_OF_BLOCK] += 1;
+        current
+    }
 }
 
 /// The run-length coded codeword lengths of a dynamic block's header.
@@ -912,7 +1301,10 @@ fn level_params(level: Level) -> (Parser, u32, u32) {
         6 => (Parser::Lazy, 35, 65),
         7 => (Parser::Lazy, 100, 130),
         8 => (Parser::Lazy2, 300, MAX_MATCH_LEN),
-        _ => (Parser::Lazy2, 600, MAX_MATCH_LEN),
+        9 => (Parser::Lazy2, 600, MAX_MATCH_LEN),
+        10 => (Parser::NearOptimal { passes: 2 }, 600, MAX_MATCH_LEN),
+        11 => (Parser::NearOptimal { passes: 3 }, 1024, MAX_MATCH_LEN),
+        _ => (Parser::NearOptimal { passes: 4 }, 2048, MAX_MATCH_LEN),
     }
 }
 
@@ -920,7 +1312,7 @@ fn level_params(level: Level) -> (Parser, u32, u32) {
 fn store_cutoff(level: Level) -> usize {
     match level.get() {
         0 => usize::MAX,
-        l => 55 - 4 * usize::from(l),
+        l => 55usize.saturating_sub(4 * usize::from(l)),
     }
 }
 
@@ -943,6 +1335,7 @@ pub struct Compressor {
     length_codeword_lens: [u32; MAX_MATCH_LEN as usize + 1],
     fast_ht: Option<FastHashTable>,
     chains: Option<HashChains>,
+    near_opt: Option<NearOptimalBuffers>,
     sequences: Vec<Sequence>,
     /// The sequence being built.
     current: usize,
@@ -989,6 +1382,7 @@ impl Compressor {
             length_codeword_lens: [0; MAX_MATCH_LEN as usize + 1],
             fast_ht: None,
             chains: None,
+            near_opt: None,
             sequences: Vec::new(),
             current: 0,
         };
@@ -1027,6 +1421,17 @@ impl Compressor {
             Parser::Greedy | Parser::Lazy | Parser::Lazy2 => {
                 if self.chains.is_none() {
                     self.chains = Some(HashChains::new());
+                }
+                if self.sequences.is_empty() {
+                    self.sequences = vec![Sequence::default(); MAX_SEQUENCES + 1];
+                }
+            }
+            Parser::NearOptimal { .. } => {
+                if self.chains.is_none() {
+                    self.chains = Some(HashChains::new());
+                }
+                if self.near_opt.is_none() {
+                    self.near_opt = Some(NearOptimalBuffers::default());
                 }
                 if self.sequences.is_empty() {
                     self.sequences = vec![Sequence::default(); MAX_SEQUENCES + 1];
@@ -1093,6 +1498,33 @@ impl Compressor {
         Ok(self.gzip_to_sink(input, SliceSink::new(output))?.pos)
     }
 
+    /// Compresses `input` to an RFC 1952 gzip stream carrying `header` metadata (`MTIME`,
+    /// `OS`, `XFL`, `FEXTRA`, `FNAME`, `FCOMMENT`, and 16-bit `FHCRC` when requested).
+    #[must_use]
+    pub fn gzip_compress_with_header(&mut self, input: &[u8], header: &GzipHeader) -> Vec<u8> {
+        let out = Vec::with_capacity(gzip_compress_bound_with_header(input.len(), header));
+        let Ok(out) = self.gzip_with_header_to_sink(input, header, out);
+        out
+    }
+
+    /// Compresses `input` as an RFC 1952 gzip stream carrying `header` metadata into `output`,
+    /// returning the number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InsufficientSpace`] if the header, compressed payload, and trailer do not fit
+    /// in `output`.
+    pub fn gzip_compress_into_with_header(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        header: &GzipHeader,
+    ) -> Result<usize, Error> {
+        Ok(self
+            .gzip_with_header_to_sink(input, header, SliceSink::new(output))?
+            .pos)
+    }
+
     fn deflate_to_sink<S: ByteSink>(&mut self, input: &[u8], mut sink: S) -> Result<S, S::Error> {
         if input.len() <= store_cutoff(self.level) {
             store_to_sink(input, &mut sink)?;
@@ -1118,11 +1550,27 @@ impl Compressor {
         Ok(sink)
     }
 
+    fn gzip_with_header_to_sink<S: ByteSink>(
+        &mut self,
+        input: &[u8],
+        header: &GzipHeader,
+        mut sink: S,
+    ) -> Result<S, S::Error> {
+        write_gzip_header(header, &mut sink)?;
+        let mut sink = self.deflate_to_sink(input, sink)?;
+        sink.extend(&crc32(input).to_le_bytes())?;
+        sink.extend(&(input.len() as u32).to_le_bytes())?;
+        Ok(sink)
+    }
+
     fn compress_blocks<S: ByteSink>(
         &mut self,
         input: &[u8],
         output: &mut BitWriter<S>,
     ) -> Result<(), S::Error> {
+        if let Parser::NearOptimal { passes } = self.parser {
+            return self.compress_near_optimal(input, output, passes);
+        }
         match self.parser {
             Parser::Store => return store_to_sink(input, &mut output.sink),
             Parser::Fast => {
@@ -1130,7 +1578,7 @@ impl Compressor {
                 ht.reset();
                 ht.dirty = true;
             }
-            Parser::Greedy | Parser::Lazy | Parser::Lazy2 => {
+            Parser::Greedy | Parser::Lazy | Parser::Lazy2 | Parser::NearOptimal { .. } => {
                 let chains = self.chains.get_or_insert_with(HashChains::new);
                 chains.reset();
                 chains.dirty = true;
@@ -1161,7 +1609,9 @@ impl Compressor {
                     next_min_len_update += (end - next_min_len_update).min(pos - block_start);
                 }
                 pos = match self.parser {
-                    Parser::Store | Parser::Fast => self.parse_fast(input, pos, &mut limits),
+                    Parser::Store | Parser::Fast | Parser::NearOptimal { .. } => {
+                        self.parse_fast(input, pos, &mut limits)
+                    }
                     Parser::Greedy => self.parse_greedy(input, pos, min_len, &mut limits),
                     Parser::Lazy | Parser::Lazy2 => {
                         self.parse_lazy(input, pos, min_len, &mut limits)
@@ -1178,6 +1628,160 @@ impl Compressor {
             }
         }
         Ok(())
+    }
+
+    /// Near-optimal iterative forward-DP compression for levels 10 to 12.
+    fn compress_near_optimal<S: ByteSink>(
+        &mut self,
+        input: &[u8],
+        output: &mut BitWriter<S>,
+        refinement_passes: u8,
+    ) -> Result<(), S::Error> {
+        if input.is_empty() {
+            return write_stored_blocks(output, &[], true);
+        }
+        {
+            let chains = self.chains.get_or_insert_with(HashChains::new);
+            chains.reset();
+            chains.dirty = true;
+            if input.len() >= 4 {
+                chains.advance_hashes(input, 0);
+            }
+        }
+
+        let end = input.len();
+        let mut pos = 0usize;
+        while pos < end {
+            let block_start = pos;
+            let block_limit = if end - pos < SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH {
+                end
+            } else {
+                pos + SOFT_MAX_BLOCK_LENGTH
+            };
+            self.splitter = BlockSplitter::default();
+            let initial_min_len =
+                initial_min_match_len(&input[block_start..block_limit], self.max_search_depth);
+
+            {
+                let chains = self.chains.get_or_insert_with(HashChains::new);
+                let bufs = self
+                    .near_opt
+                    .get_or_insert_with(NearOptimalBuffers::default);
+                bufs.match_offsets.clear();
+                bufs.match_candidates.clear();
+
+                let mut greedy_end = pos;
+                while pos < block_limit {
+                    bufs.match_offsets.push(bufs.match_candidates.len() as u32);
+                    let max_len = (end - pos).min(MAX_MATCH_LEN as usize) as u32;
+                    let nice_len = self.nice_match_len.min(max_len);
+                    let longest = chains.find_matches(
+                        input,
+                        pos,
+                        max_len,
+                        nice_len,
+                        self.max_search_depth,
+                        &mut bufs.match_candidates,
+                    );
+
+                    if pos >= greedy_end {
+                        if longest >= initial_min_len {
+                            self.splitter.observe_match(longest);
+                            greedy_end = pos + longest as usize;
+                        } else {
+                            self.splitter.observe_literal(input[pos]);
+                            greedy_end = pos + 1;
+                        }
+                    }
+
+                    pos += 1;
+                    if pos == greedy_end && self.splitter.should_end_block(block_start, pos, end) {
+                        break;
+                    }
+                }
+                bufs.match_offsets.push(bufs.match_candidates.len() as u32);
+            }
+
+            self.optimize_and_write_block(
+                output,
+                &input[block_start..pos],
+                pos == end,
+                refinement_passes,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Runs Pass 1 with initial static symbol bit costs followed by `refinement_passes`
+    /// iterative Huffman cost-refinement passes, retaining whichever pass achieves the minimum
+    /// exact encoded block bit length before emitting the block.
+    fn optimize_and_write_block<S: ByteSink>(
+        &mut self,
+        output: &mut BitWriter<S>,
+        block: &[u8],
+        is_final: bool,
+        refinement_passes: u8,
+    ) -> Result<(), S::Error> {
+        let total_passes = usize::from(refinement_passes) + 1;
+        let mut prev_lens = [0u8; MAX_HEADER_LENS];
+        let mut best_bits = u32::MAX;
+        let mut best_freqs = Frequencies::default();
+        let mut best_current = 0usize;
+        let mut best_is_latest = false;
+
+        for pass in 0..total_passes {
+            if pass > 1 && self.codes.lens == prev_lens {
+                break;
+            }
+            let costs = if pass == 0 {
+                initial_static_bit_costs()
+            } else {
+                prev_lens = self.codes.lens;
+                codes_to_bit_costs(&self.codes)
+            };
+
+            {
+                let bufs = self
+                    .near_opt
+                    .get_or_insert_with(NearOptimalBuffers::default);
+                bufs.run_forward_dp(block, &costs);
+                self.current = bufs.extract_sequences(block, &mut self.sequences, &mut self.freqs);
+            }
+            self.codes.rebuild(&self.freqs);
+            self.prepare_dynamic_header();
+            let [dyn_cost, fix_cost, sto_cost] = self.block_costs(output.count, block.len());
+            let real_bits = dyn_cost.min(fix_cost.min(sto_cost));
+
+            if real_bits <= best_bits {
+                best_bits = real_bits;
+                best_freqs = self.freqs.clone();
+                best_current = self.current;
+                let bufs = self
+                    .near_opt
+                    .get_or_insert_with(NearOptimalBuffers::default);
+                bufs.best_sequences.clear();
+                bufs.best_sequences
+                    .extend_from_slice(&self.sequences[..=self.current]);
+                best_is_latest = true;
+            } else {
+                best_is_latest = false;
+            }
+        }
+
+        if !best_is_latest {
+            self.freqs = best_freqs;
+            self.current = best_current;
+            let bufs = self
+                .near_opt
+                .get_or_insert_with(NearOptimalBuffers::default);
+            if self.sequences.len() <= best_current {
+                self.sequences.resize(best_current + 1, Sequence::default());
+            }
+            self.sequences[..=best_current].copy_from_slice(&bufs.best_sequences[..=best_current]);
+            self.codes.rebuild(&self.freqs);
+        }
+
+        self.write_block(output, block, is_final)
     }
 
     fn begin_block(&mut self) {
@@ -1661,6 +2265,70 @@ fn gzip_header(level: Level) -> [u8; 10] {
     [0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, xfl, 0xFF]
 }
 
+fn write_gzip_header<S: ByteSink>(header: &GzipHeader, sink: &mut S) -> Result<(), S::Error> {
+    let mut flg = 0u8;
+    if header.header_crc {
+        flg |= FLG_FHCRC;
+    }
+    if header.extra.is_some() {
+        flg |= FLG_FEXTRA;
+    }
+    if header.name.is_some() {
+        flg |= FLG_FNAME;
+    }
+    if header.comment.is_some() {
+        flg |= FLG_FCOMMENT;
+    }
+
+    let mtime = header.mtime.to_le_bytes();
+    let fixed = [
+        0x1F, 0x8B, 0x08, flg, mtime[0], mtime[1], mtime[2], mtime[3], header.xfl, header.os,
+    ];
+    sink.extend(&fixed)?;
+    let mut hcrc = if header.header_crc { crc32(&fixed) } else { 0 };
+
+    if let Some(extra) = &header.extra {
+        let slice = &extra[..extra.len().min(u16::MAX as usize)];
+        let xlen = (slice.len() as u16).to_le_bytes();
+        sink.extend(&xlen)?;
+        sink.extend(slice)?;
+        if header.header_crc {
+            hcrc = crc32_update(hcrc, &xlen);
+            hcrc = crc32_update(hcrc, slice);
+        }
+    }
+
+    if let Some(name) = &header.name {
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let slice = &name[..end];
+        sink.extend(slice)?;
+        sink.push(0)?;
+        if header.header_crc {
+            hcrc = crc32_update(hcrc, slice);
+            hcrc = crc32_update(hcrc, &[0]);
+        }
+    }
+
+    if let Some(comment) = &header.comment {
+        let end = comment
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(comment.len());
+        let slice = &comment[..end];
+        sink.extend(slice)?;
+        sink.push(0)?;
+        if header.header_crc {
+            hcrc = crc32_update(hcrc, slice);
+            hcrc = crc32_update(hcrc, &[0]);
+        }
+    }
+
+    if header.header_crc {
+        sink.extend(&(hcrc as u16).to_le_bytes())?;
+    }
+    Ok(())
+}
+
 fn deflate_one_shot<S: ByteSink>(input: &[u8], level: Level, mut sink: S) -> Result<S, S::Error> {
     if input.len() <= store_cutoff(level) {
         store_to_sink(input, &mut sink)?;
@@ -1693,6 +2361,13 @@ pub const fn zlib_compress_bound(len: usize) -> usize {
 pub const fn gzip_compress_bound(len: usize) -> usize {
     // A 10-byte header and an 8-byte trailer (CRC-32 and input size modulo 2^32).
     deflate_compress_bound(len).saturating_add(10 + 8)
+}
+
+/// The largest gzip stream [`gzip_compress_with_header`] can produce from `len` bytes and
+/// `header`, at any level.
+#[must_use]
+pub fn gzip_compress_bound_with_header(len: usize, header: &GzipHeader) -> usize {
+    gzip_compress_bound(len).saturating_add(header.extra_encoded_len())
 }
 
 /// Compresses `input` to a raw DEFLATE stream at `level` (`libdeflate_deflate_compress`).
@@ -1764,6 +2439,40 @@ pub fn gzip_compress(input: &[u8], level: Level) -> Vec<u8> {
 pub fn gzip_compress_into(input: &[u8], output: &mut [u8], level: Level) -> Result<usize, Error> {
     let mut sink = SliceSink::new(output);
     sink.extend(&gzip_header(level))?;
+    let mut sink = deflate_one_shot(input, level, sink)?;
+    sink.extend(&crc32(input).to_le_bytes())?;
+    sink.extend(&(input.len() as u32).to_le_bytes())?;
+    Ok(sink.pos)
+}
+
+/// Compresses `input` to an RFC 1952 gzip stream at `level` carrying `header` metadata
+/// (`MTIME`, `OS`, `XFL`, `FEXTRA`, null-terminated Latin-1 `FNAME` and `FCOMMENT`, and
+/// 16-bit `FHCRC` when requested).
+#[must_use]
+pub fn gzip_compress_with_header(input: &[u8], level: Level, header: &GzipHeader) -> Vec<u8> {
+    let mut out = Vec::with_capacity(gzip_compress_bound_with_header(input.len(), header));
+    let Ok(()) = write_gzip_header(header, &mut out);
+    let Ok(mut out) = deflate_one_shot(input, level, out);
+    out.extend_from_slice(&crc32(input).to_le_bytes());
+    out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    out
+}
+
+/// Compresses `input` as an RFC 1952 gzip stream into `output` at `level` carrying `header`
+/// metadata, returning the number of bytes written.
+///
+/// # Errors
+///
+/// [`Error::InsufficientSpace`] if the header, compressed payload, and trailer do not fit in
+/// `output`.
+pub fn gzip_compress_into_with_header(
+    input: &[u8],
+    output: &mut [u8],
+    level: Level,
+    header: &GzipHeader,
+) -> Result<usize, Error> {
+    let mut sink = SliceSink::new(output);
+    write_gzip_header(header, &mut sink)?;
     let mut sink = deflate_one_shot(input, level, sink)?;
     sink.extend(&crc32(input).to_le_bytes())?;
     sink.extend(&(input.len() as u32).to_le_bytes())?;
@@ -1874,7 +2583,7 @@ mod tests {
             .collect();
 
         let mut reusable = Compressor::new(Level::L0);
-        for raw_level in 0..=9 {
+        for raw_level in 0..=12 {
             let level = Level::new(raw_level).unwrap();
             reusable.set_level(level);
             assert_eq!(reusable.level(), level);
