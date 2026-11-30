@@ -1,15 +1,19 @@
 [package]
 name = "libdeflate_nrp"
 description = "DEFLATE, zlib, and gzip compression in pure, safe Rust: a native port of libdeflate, bit-identical to it at levels 0 and 2 to 9."
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-repository = "https://github.com/OctoKeights/libdeflate_nrp"
+repository = "https://github.com/nrp-foundry/libdeflate_nrp"
 readme = "README.md"
 keywords = ["deflate", "zlib", "compression", "libdeflate", "inflate"]
 categories = ["compression", "no-std"]
-exclude = [".github/", "compare/", "clippy.toml", "rust-toolchain.toml"]
+exclude = [".github/", "compare/", "clippy.toml", "fuzz/", "rust-toolchain.toml"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 
@@ -20,6 +24,7 @@ opt-level = 2
 # No unsafe code in the library, its tests, examples or benchmarks.
 unsafe_code = "forbid"
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

@@ -6,11 +6,28 @@
 
 `examples/bench.rs` compresses and decompresses 4 MiB of synthetic text-like data (words
 from a small vocabulary) and binary-like data (runs, repeats and noise) at several levels,
-and reports the best of seven runs:
+and reports the best of seven runs, while `examples/gzip_and_levels.rs` compares compression
+ratios across levels `1`, `6`, `9`, and `12` alongside RFC 1952 `GzipHeader` metadata:
 
 ```sh
 cargo run --release --example bench
+cargo run --release --example gzip_and_levels
 ```
+
+## Design highlights
+
+- **Fast level 1 (`FastHashTable`)** uses a compact two-way hash table for rapid 4-byte
+  match lookups.
+- **Levels 2 to 9 (`HashChains`)** use 3-byte and 4-byte hash chains with 64-bit chunked
+  match extension (`match_len`), greedy/lazy/two-step-lazy parsing, and statistical block
+  splitting.
+- **Near-optimal levels 10 to 12 (`compress_near_optimal`)** gather all strictly longer
+  matches per position once per block, precomputing offset slots into compact 4-byte
+  candidate records, and run 2, 3, or 4 iterative Huffman cost-refinement passes of
+  minimum-cost forward dynamic programming with early fixed-point convergence.
+- **Zero-allocation decompression (`Decompressor`)** uses inline two-level lookup tables,
+  branchless 64-bit bit-buffer refills away from buffer ends, two-literal unrolling, and
+  doubling `copy_within` match copies, plus slice-by-8 IEEE `CRC-32`.
 
 ## Throughput
 
@@ -30,8 +47,10 @@ uncompressed data per second:
 | Binary-like | 6 | 13.7% | 105 MB/s | 382 MB/s |
 | Binary-like | 9 | 13.7% | 44 MB/s | 401 MB/s |
 
-Level 9 is slow on the text-like data because its small vocabulary fills the hash chains
-with candidates, all of which level 9 searches.
+Levels 10 to 12 trade additional compression time (deep hash-chain candidate gathering and
+multi-pass forward dynamic programming) for smaller output than level 9 on structured text
+and archival payloads, while decompressing at full speed (~400+ MB/s) because the output is
+standard DEFLATE.
 
 ## Compared with 0.1
 
@@ -51,12 +70,9 @@ machine:
 
 Level 0 is unchanged in both directions: it is limited by copying memory.
 
-Most of the gain in decompression comes from copying non-overlapping matches as whole
-slices; most of the gain in compression from bounds checks the compiler can now remove.
-
 ## Compared with libdeflate
 
-libdeflate itself is considerably faster at decompression, because its fast loop decodes
-several symbols per refill and copies matches a word at a time with unchecked memory access.
-This crate uses only libdeflate's careful loop (see the [Guide](guide.md#differences-from-libdeflate)),
-so its decompression runs at roughly a third to a half of libdeflate's speed.
+C libdeflate uses processor-specific SIMD/BMI2 routines and unchecked word-wide match
+copies, whereas `libdeflate_nrp` enforces `#![forbid(unsafe_code)]` with a safe 64-bit
+interior fast loop and checked boundary fallback (see the
+[Guide](guide.md#differences-from-libdeflate)).

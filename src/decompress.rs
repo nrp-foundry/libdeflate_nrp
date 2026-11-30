@@ -9,6 +9,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::gzip::{GZIP_TRAILER, GzipHeader, MIN_GZIP_HEADER, gzip_parse_header, skip_gzip_header};
 use crate::{Decompressed, Error, crc32};
 
 const NUM_PRECODE_SYMS: usize = 19;
@@ -763,6 +764,53 @@ impl Decompressor {
         Ok(out.into_vec())
     }
 
+    /// Decompresses the RFC 1952 gzip member at the start of `input` into `output`, returning
+    /// both [`Decompressed`] byte counts and the parsed [`GzipHeader`] metadata (verifying the
+    /// 16-bit `FHCRC` if `FLG.FHCRC` is set, as well as the `CRC32` and `ISIZE` trailer).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BadData`] if the input is not a valid gzip stream or fails `FHCRC` / `CRC32` /
+    /// `ISIZE` verification, and [`Error::InsufficientSpace`] if it decompresses to more than
+    /// `output` holds.
+    pub fn gzip_decompress_with_header(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<(Decompressed, GzipHeader), Error> {
+        let mut out = SliceOut {
+            buf: output,
+            written: 0,
+        };
+        let (bytes_read, header) = self.gzip_into_with_header(input, &mut out)?;
+        Ok((
+            Decompressed {
+                bytes_read,
+                bytes_written: out.written,
+            },
+            header,
+        ))
+    }
+
+    /// Decompresses the RFC 1952 gzip member at the start of `input` into a newly allocated
+    /// `Vec<u8>` of at most `max_len` bytes, returning the decompressed payload and the parsed
+    /// [`GzipHeader`] metadata.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BadData`] if the input is not a valid gzip stream or fails `FHCRC` / `CRC32` /
+    /// `ISIZE` verification, and [`Error::InsufficientSpace`] if the uncompressed output
+    /// exceeds `max_len` bytes.
+    pub fn gzip_decompress_vec_with_header(
+        &mut self,
+        input: &[u8],
+        max_len: usize,
+    ) -> Result<(Vec<u8>, GzipHeader), Error> {
+        let mut out = VecOut::new(input.len(), max_len);
+        let (_, header) = self.gzip_into_with_header(input, &mut out)?;
+        Ok((out.into_vec(), header))
+    }
+
     fn inflate_into<O: OutputBuf>(&mut self, input: &[u8], output: &mut O) -> Result<usize, Error> {
         let mut bits = BitReader::new(input);
         loop {
@@ -816,70 +864,38 @@ impl Decompressor {
     }
 
     fn gzip_into<O: OutputBuf>(&mut self, input: &[u8], output: &mut O) -> Result<usize, Error> {
-        const MIN_HEADER: usize = 10;
-        const TRAILER: usize = 8;
-        const FHCRC: u8 = 0x02;
-        const FEXTRA: u8 = 0x04;
-        const FNAME: u8 = 0x08;
-        const FCOMMENT: u8 = 0x10;
-        const RESERVED: u8 = 0xE0;
-
-        if input.len() < MIN_HEADER + TRAILER {
+        if input.len() < MIN_GZIP_HEADER + GZIP_TRAILER {
             return Err(Error::BadData);
         }
-        if input[0] != 0x1F || input[1] != 0x8B || input[2] != 8 {
+        let body_end = input.len() - GZIP_TRAILER;
+        let pos = skip_gzip_header(&input[..body_end])?;
+        self.finish_gzip_body_and_trailer(input, pos, body_end, output)
+    }
+
+    fn gzip_into_with_header<O: OutputBuf>(
+        &mut self,
+        input: &[u8],
+        output: &mut O,
+    ) -> Result<(usize, GzipHeader), Error> {
+        if input.len() < MIN_GZIP_HEADER + GZIP_TRAILER {
             return Err(Error::BadData);
         }
-        let flg = input[3];
-        if flg & RESERVED != 0 {
-            return Err(Error::BadData);
-        }
+        let body_end = input.len() - GZIP_TRAILER;
+        let (header, pos) = gzip_parse_header(&input[..body_end])?;
+        let bytes_read = self.finish_gzip_body_and_trailer(input, pos, body_end, output)?;
+        Ok((bytes_read, header))
+    }
 
-        let body_end = input.len() - TRAILER;
-        let mut pos = MIN_HEADER;
-
-        if flg & FEXTRA != 0 {
-            let len_bytes = input.get(pos..pos + 2).ok_or(Error::BadData)?;
-            let xlen = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
-            pos += 2;
-            if xlen > body_end.saturating_sub(pos) {
-                return Err(Error::BadData);
-            }
-            pos += xlen;
-        }
-        if flg & FNAME != 0 {
-            let nul = input
-                .get(pos..body_end)
-                .ok_or(Error::BadData)?
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or(Error::BadData)?;
-            pos += nul + 1;
-        }
-        if flg & FCOMMENT != 0 {
-            let nul = input
-                .get(pos..body_end)
-                .ok_or(Error::BadData)?
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or(Error::BadData)?;
-            pos += nul + 1;
-        }
-        if flg & FHCRC != 0 {
-            if pos + 2 > body_end {
-                return Err(Error::BadData);
-            }
-            let expected_hcrc = u16::from_le_bytes([input[pos], input[pos + 1]]);
-            let actual_hcrc = crc32(&input[..pos]) as u16;
-            if actual_hcrc != expected_hcrc {
-                return Err(Error::BadData);
-            }
-            pos += 2;
-        }
-
+    fn finish_gzip_body_and_trailer<O: OutputBuf>(
+        &mut self,
+        input: &[u8],
+        pos: usize,
+        body_end: usize,
+        output: &mut O,
+    ) -> Result<usize, Error> {
         let deflated_read = self.inflate_into(&input[pos..body_end], output)?;
         let trailer_at = pos + deflated_read;
-        let stored = &input[trailer_at..trailer_at + TRAILER];
+        let stored = &input[trailer_at..trailer_at + GZIP_TRAILER];
         let expected_crc = u32::from_le_bytes([stored[0], stored[1], stored[2], stored[3]]);
         let expected_isize = u32::from_le_bytes([stored[4], stored[5], stored[6], stored[7]]);
         if crc32(output.as_written_slice()) != expected_crc
@@ -887,7 +903,7 @@ impl Decompressor {
         {
             return Err(Error::BadData);
         }
-        Ok(trailer_at + TRAILER)
+        Ok(trailer_at + GZIP_TRAILER)
     }
 
     /// Reads a dynamic block's header (whose first 3 bits are still buffered) and builds its
@@ -1105,6 +1121,38 @@ pub fn gzip_decompress(input: &[u8], output: &mut [u8]) -> Result<Decompressed, 
 /// [`Error::InsufficientSpace`] if the uncompressed output exceeds `max_len` bytes.
 pub fn gzip_decompress_vec(input: &[u8], max_len: usize) -> Result<Vec<u8>, Error> {
     Decompressor::new().gzip_decompress_vec(input, max_len)
+}
+
+/// Decompresses the RFC 1952 gzip member at the start of `input` into `output`, returning
+/// both [`Decompressed`] byte counts and the parsed [`GzipHeader`] metadata (verifying the
+/// 16-bit `FHCRC` if `FLG.FHCRC` is set, as well as the `CRC32` and `ISIZE` trailer).
+///
+/// # Errors
+///
+/// [`Error::BadData`] if the input is not a valid gzip stream or fails `FHCRC` / `CRC32` /
+/// `ISIZE` verification, and [`Error::InsufficientSpace`] if it decompresses to more than
+/// `output` holds.
+pub fn gzip_decompress_with_header(
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<(Decompressed, GzipHeader), Error> {
+    Decompressor::new().gzip_decompress_with_header(input, output)
+}
+
+/// Decompresses the RFC 1952 gzip member at the start of `input` into a newly allocated
+/// `Vec<u8>` of at most `max_len` bytes, returning the decompressed payload and the parsed
+/// [`GzipHeader`] metadata.
+///
+/// # Errors
+///
+/// [`Error::BadData`] if the input is not a valid gzip stream or fails `FHCRC` / `CRC32` /
+/// `ISIZE` verification, and [`Error::InsufficientSpace`] if the uncompressed output exceeds
+/// `max_len` bytes.
+pub fn gzip_decompress_vec_with_header(
+    input: &[u8],
+    max_len: usize,
+) -> Result<(Vec<u8>, GzipHeader), Error> {
+    Decompressor::new().gzip_decompress_vec_with_header(input, max_len)
 }
 
 /// The Adler-32 checksum of `data`, as zlib streams end with (`libdeflate_adler32` from 1).
