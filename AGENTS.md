@@ -1,0 +1,57 @@
+# libdeflate_nrp
+
+> Pure, safe `#![no_std]` Rust port of Eric Biggers's libdeflate (DEFLATE, zlib, and RFC 1952 gzip), bit-identical at levels 0 and 2-9 with near-optimal DP parsing at levels 10-12.
+
+- **Stack:** Rust 2024 (MSRV 1.100, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero dependencies)
+- **Single Source of Truth:** This file and `.agents/` govern all coding agents. Check `.agents/handoff.md` (if present) and any local `AGENTS.md` in subdirectories you touch.
+
+## Commands
+
+| Task | Command |
+| :--- | :--- |
+| Install | `cargo fetch` |
+| Dev | `cargo test --lib` |
+| Single Test | `cargo test --test golden <test_name> -- --nocapture` |
+| Affected / Package Test | `cargo test --lib` |
+| Full Test | `cargo test && cargo test --release` |
+| Lint / Format | `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo doc --no-deps` |
+| Typecheck | `cargo check --no-default-features --target thumbv7em-none-eabihf && cargo check --no-default-features --target wasm32-unknown-unknown` |
+| Build | `cargo build --release` |
+
+## Boundaries
+
+| Policy | Scope |
+| :--- | :--- |
+| **Do freely** | Read code, trace callers/graphs, run local tests/linters/builds, make focused edits on a feature branch. |
+| **Ask first** | Add/upgrade dependencies, alter public APIs or DB schemas, rename/delete shared modules, change CI/infra, edit `AGENTS.md` or `.agents/`, merge PRs, or do broad refactors. |
+| **Never do** | Push directly to `main`, pass `--no-verify`, force-push shared branches, commit secrets/env files, run unapproved destructive resets (`reset --hard`, `DROP`), weaken checks/characterization tests, imitate quarantined legacy code, or guess past 2 failed bug hypotheses. |
+
+## Task-Tier Routing
+
+| Tier | Scope | Required Rigor |
+| :--- | :--- | :--- |
+| **Tier 1** | Localized fix / 1–2 files | Edit directly, run single test + lint, atomic commit, report concisely. No ceremony. |
+| **Tier 2** | Multi-file feature or refactor | **Multi-Agent Default (`agent-orchestration`):** Conductor freezes contracts (`orchestrate plan`) → parallel disjoint-lease Workers → `orchestrate verify` + Fresh-Context Two-Stage Verifier, affected suite, `sync-docs` if public surface changed, Draft PR *(phase-isolated sequential fallback if single-agent runtime)*. |
+| **Tier 3** | Schema, auth, infra, architecture | Explicit approval upfront + **Mandatory Multi-Agent Pipeline:** `spec-feature`/`threat-model` + Wave 0 contracts → parallel isolated Workers (or Clean-Room Specifier/Builder) → `orchestrate verify` + Fresh-Context Two-Stage Verifier, full suite, `sync-docs`, Draft PR, log ADR (`record-decision`). |
+
+## Canonical Examples vs. Legacy Quarantine
+
+| Pattern | Canonical Reference (Mirror This) |
+| :--- | :--- |
+| DEFLATE/zlib compressor & DP match parser | [`src/compress.rs`](./src/compress.rs) |
+| Zero-allocation table decompressor | [`src/decompress.rs`](./src/decompress.rs) |
+| Bit-identical golden & fuzz smoke suites | [`tests/golden.rs`](./tests/golden.rs) · [`tests/fuzz_smoke.rs`](./tests/fuzz_smoke.rs) |
+| Verification methodology | [`docs/verification.md`](./docs/verification.md) |
+
+- **Legacy Quarantine (Do Not Imitate):** None (clean-room `#![forbid(unsafe_code)]` Rust 2024 port; keep `compare/` C/C++ reference harnesses strictly out of the published library crate).
+
+## Known Landmines & Non-Obvious Rules
+
+- **Bit-Identical Upstream Parity:** Output and damaged-input refusals must match `libdeflate` v1.26 byte-for-byte at levels 0 and 2-9 (and exact decompression acceptance/rejection) across golden corpora (`tests/`) and differential harnesses (`compare/`).
+- **Strict `#![forbid(unsafe_code)]` & `#![no_std]`:** Enforced across library, tests, examples, and fuzz targets, and verified on `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Deliberate C-matching narrowing casts are explicitly allowed in `Cargo.toml`—never replace codec arithmetic blindly without re-running golden tests.
+- **Crate & Feature Discipline:** Keep `[dependencies]` completely empty (`core` + `alloc` only) and preserve zero-allocation decompression guarantees (`src/decompress.rs`), because `openexr_nrp` and `stb_image_nrp` depend on exact stream parity.
+
+## On-Demand Context Hub
+
+- **Rules & Skills Catalog:** [`.agents/INDEX.md`](./.agents/INDEX.md) *(skills under `.agents/skills/` are auto-discovered natively; read `INDEX.md` for all installed core, stack, and domain packs)*
+- **Project Docs:** [`docs/architecture.md`](./docs/architecture.md) · [`docs/assurance-ledger.md`](./docs/assurance-ledger.md) · [`docs/decisions/`](./docs/decisions/0000-template.md) · [`.github/pull_request_template.md`](./.github/pull_request_template.md)
